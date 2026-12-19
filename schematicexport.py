@@ -7,7 +7,10 @@ import logging
 import os
 from typing import Any, Optional
 
-from pcbnew import GetBuildVersion  # pylint: disable=import-error
+try:
+    from pcbnew import GetBuildVersion  # pylint: disable=import-error
+except ImportError:  # KiCad without Python scripting
+    GetBuildVersion = None
 
 from .core.version import is_version7
 from .part_assignments import safe_assignment_value
@@ -192,7 +195,8 @@ class SchematicExport:
         assert_schematics_not_locked(lock_paths, approved_locks)
         assert_schematics_writable(encountered)
 
-        version = GetBuildVersion()
+        ipc = getattr(self.parent, "ipc", None)
+        version = ipc.version_text() if ipc else GetBuildVersion()
         major = version.partition(".")[0]
         outcome, assignments, bom_states, pos_states = self._decisions(
             index, captured, host_syncs_pos=major.isdecimal() and int(major) >= 10

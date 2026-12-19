@@ -1,0 +1,28 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.github.bouni.kicad-jlcpcb-tools",
+  "name": "JLCPCB Tools",
+  "description": "Generate JLCPCB-compatible Gerber, Excellon, BOM and CPL files",
+  "runtime": {
+    "type": "python",
+    "version": "3"
+  },
+  "actions": [
+    {
+      "identifier": "jlcpcb-tools-action",
+      "name": "JLCPCB Tools",
+      "description": "Open JLCPCB Tools for the board in the PCB editor",
+      "show-button": true,
+      "scopes": [
+        "pcb"
+      ],
+      "entrypoint": "ipc_plugin.py",
+      "icons-light": [
+        "jlcpcb-icon.png"
+      ],
+      "icons-dark": [
+        "jlcpcb-icon.png"
+      ]
+    }
+  ]
+}

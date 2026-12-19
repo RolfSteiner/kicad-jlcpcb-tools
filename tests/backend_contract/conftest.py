@@ -5,18 +5,25 @@ lanes, on boards built in real KiCad.
 """
 
 from collections.abc import Callable, Iterator, Sequence
+import importlib.util
 from types import SimpleNamespace
 
 import pytest
 
 from ..native_kicad_support import native_bindings
 from ..wx_harness import load_siblings
+from .ipc_board import ipc_board
 from .support import Board, Part, fake_board
 from .swig_board import swig_board
 
 __all__ = ["native_bindings"]
 
-BUILDERS: dict[str, Callable[..., Board]] = {"fake": fake_board, "swig": swig_board}
+BUILDERS: dict[str, Callable[..., Board]] = {
+    "fake": fake_board,
+    "swig": swig_board,
+    "ipc": ipc_board,
+}
+HAS_KIPY = importlib.util.find_spec("kipy") is not None
 NATIVE_KICAD = [
     pytest.mark.native_kicad,
     # A string condition is evaluated when the test runs, after a required
@@ -39,6 +46,7 @@ def backend_modules() -> Iterator[SimpleNamespace]:
             "kicad_backend.records",
             "kicad_backend.swig",
             "kicad_backend.swig.dialects",
+            *(("kicad_backend.ipc", "kicad_backend.ipc.client") if HAS_KIPY else ()),
         ),
         {},
     ) as modules:
@@ -48,10 +56,23 @@ def backend_modules() -> Iterator[SimpleNamespace]:
             records=modules["kicad_backend.records"],
             swig=modules["kicad_backend.swig"],
             dialects=modules["kicad_backend.swig.dialects"],
+            ipc=modules.get("kicad_backend.ipc"),
+            ipc_client=modules.get("kicad_backend.ipc.client"),
         )
 
 
-@pytest.fixture(params=["fake", pytest.param("swig", marks=NATIVE_KICAD)])
+@pytest.fixture(
+    params=[
+        "fake",
+        pytest.param("swig", marks=NATIVE_KICAD),
+        pytest.param(
+            "ipc",
+            marks=pytest.mark.skipif(
+                not HAS_KIPY, reason="kicad-python is not installed"
+            ),
+        ),
+    ]
+)
 def board(
     request: pytest.FixtureRequest, backend_modules: SimpleNamespace
 ) -> Callable[[Sequence[Part]], Board]:

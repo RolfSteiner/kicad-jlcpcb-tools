@@ -23,6 +23,7 @@ class EmptyCopperZonesDialog(wx.Dialog):
         regions: Sequence[EmptyCopperZone],
         *,
         for_review: bool = True,
+        preview_unavailable: Optional[str] = None,  # noqa: UP045
     ) -> None:
         super().__init__(
             parent,
@@ -112,10 +113,13 @@ class EmptyCopperZonesDialog(wx.Dialog):
             self.Bind(wx.EVT_SIZE, self._on_size)
             self._wrap_text()
             self.Layout()
-            try:
-                self._renderer = ZonePreviewRenderer(board, pcbnew_module)
-            except Exception as error:
-                self._renderer_error = str(error)
+            if preview_unavailable:
+                self._renderer_error = preview_unavailable
+            else:
+                try:
+                    self._renderer = ZonePreviewRenderer(board, pcbnew_module)
+                except Exception as error:
+                    self._renderer_error = str(error)
             if self._regions:
                 self.zones_list.SetSelection(0)
             self._update_preview()

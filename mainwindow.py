@@ -19,7 +19,10 @@ import sqlite3
 import sys
 import time
 
-import pcbnew as kicad_pcbnew
+try:
+    import pcbnew as kicad_pcbnew
+except ImportError:  # KiCad without Python scripting: the window uses IPC
+    kicad_pcbnew = None
 import wx  # pylint: disable=import-error
 import wx.dataview as dv  # pylint: disable=import-error
 from wx import adv  # pylint: disable=import-error
@@ -95,6 +98,7 @@ from .events import (
     LogboxAppendEvent,
 )
 from .fabrication import Fabrication
+from .fabrication_ipc import IpcFabrication
 from .fabrication_archive import ArchiveEntry
 from .generate_hooks import format_hook_error, run_configured_hook
 from .generation_review import (
@@ -109,6 +113,7 @@ from .generation_review import (
     value_mismatch_findings,
 )
 from .generation_review_dialog import GenerationReviewDialog
+from .ipc_findings import unavailable_findings
 from .helpers import (
     PLUGIN_PATH,
     GetScaleFactor,
@@ -125,6 +130,7 @@ from .impedance.model import ValidationError as ImpedanceValidationError
 from .impedance.service import export_reports as export_impedance_reports
 from .kicad_backend import BOARD_REPLACED_REASON, BoardChanged, BoardLock, BoardSnapshot
 from .kicad_backend.swig import SwigBackend
+from .kicad_backend.unavailable import IPC_DISABLED
 from .kicad_backend.swig.board_items import collection_items
 from .kicad_backend.swig.read import board_identity, footprints_by_key
 from .kicad_drc import DRCViolationCounter
@@ -231,6 +237,14 @@ def _read_impedance_for_generation(
                 continue
 
 
+def _ipc_of(window: Any) -> Any:
+    """Return the window's IPC session, or None on a KiCad with Python scripting.
+
+    A stand-in window that was never built has no such attribute.
+    """
+    return getattr(window, "ipc", None)
+
+
 def _board_has_variants(board: Any) -> bool:
     """Detect native variants independently of catalog or project initialization."""
     variant_names = getattr(board, "GetVariantNamesForUI", None)
@@ -287,16 +301,22 @@ class _WindowCatalog:
 class JLCPCBTools(wx.Frame):
     """JLCPCBTools main application window."""
 
+    # The IPC session on a KiCad without Python scripting; None on the others.
+    ipc: Any = None
+
     def __init__(
         self,
         parent: Optional[wx.Window],
         kicad_provider: KicadProvider = KicadProvider(),
         commit: Optional[Callable[[Callable[[], None]], None]] = None,
+        ipc_host: Any = None,
     ) -> None:
         """Open the window for the board the provider's PCB editor has open.
 
         ``commit`` runs a board write inside KiCad's action wrapper, for one
-        undo step; the action plugin supplies it.
+        undo step; the action plugin supplies it. ``ipc_host`` is given, in
+        place of the provider, on a KiCad with no Python scripting: the board
+        is then read through KiCad's IPC API.
         """
         self.library: Optional[Library] = None
         self._catalog_details: LcscDict[dict[str, Any]] = LcscDict()
@@ -306,14 +326,19 @@ class JLCPCBTools(wx.Frame):
         self._closing = False
         self._saving_on_close = False
         self._generating = False
-        self.pcbnew = kicad_provider.get_pcbnew()
-        board = self.pcbnew.GetBoard()
-        self._schematic_board_identity = board_identity(board)
+        self.ipc = ipc_host
+        self.pcbnew = ipc_host.pcbnew if ipc_host else kicad_provider.get_pcbnew()
+        board = ipc_host.board if ipc_host else self.pcbnew.GetBoard()
+        self._schematic_board_identity = (
+            ipc_host.board_identity() if ipc_host else board_identity(board)
+        )
         # One lock for the board: the backend's, which the session uses and
         # hands to the variant matrix, so all three refuse it for the same
         # reason.
         self.session = PluginSession(
-            SwigBackend(
+            ipc_host.backend(BoardLock(self._schematic_board_identity))
+            if ipc_host
+            else SwigBackend(
                 self.pcbnew,
                 commit=commit,
                 lock=BoardLock(self._schematic_board_identity),
@@ -351,8 +376,8 @@ class JLCPCBTools(wx.Frame):
         self.window = wx.GetTopLevelParent(self)
         self.SetSize(HighResWxSize(self.window, wx.Size(1300, 800)))
         self.scale_factor = GetScaleFactor(self.window)
-        self.project_path = os.path.split(self.pcbnew.GetBoard().GetFileName())[0]
-        self.board_name = os.path.split(self.pcbnew.GetBoard().GetFileName())[1]
+        self.project_path = os.path.split(board_filename)[0]
+        self.board_name = os.path.split(board_filename)[1]
         self.schematic_name = f"{self.board_name.split('.')[0]}.kicad_sch"
         self.hide_bom_parts = False
         self.hide_pos_parts = False
@@ -467,7 +492,11 @@ class JLCPCBTools(wx.Frame):
         self.layer_selection.SetSelection(0)
 
         self.upper_toolbar.AddControl(self.layer_selection)
-        self._impedance = ImpedanceControls(self, self.upper_toolbar)
+        self._impedance = (
+            None if self.ipc else ImpedanceControls(self, self.upper_toolbar)
+        )
+        if self.ipc:
+            self.upper_toolbar.AddControl(self._ipc_notice())
 
         self.upper_toolbar.AddStretchableSpace()
 
@@ -1024,7 +1053,23 @@ class JLCPCBTools(wx.Frame):
         except (sqlite3.Error, OSError, ValueError, BoardChanged) as error:
             self._set_project_storage_error(error)
 
-        self.logger.debug("kicad version: %s", kicad_pcbnew.GetBuildVersion())
+        self.logger.debug(
+            "kicad version: %s",
+            _ipc_of(self).version_text()
+            if _ipc_of(self)
+            else kicad_pcbnew.GetBuildVersion(),
+        )
+
+    def _ipc_notice(self) -> wx.StaticText:
+        """Say in the toolbar what this KiCad cannot do yet, and list the features off."""
+        notice = wx.StaticText(
+            self.upper_toolbar,
+            label="  KiCad without Python scripting: some features are off  ",
+        )
+        notice.SetToolTip(
+            "\n".join(self.ipc.unavailable(name) for name in IPC_DISABLED)
+        )
+        return notice
 
     def _legacy_board(self) -> Any:
         """Return the live SWIG board, after the session checks it is still the one opened.
@@ -1034,7 +1079,7 @@ class JLCPCBTools(wx.Frame):
         footprints go through ``_read_board`` instead.
         """
         self.session.check_board()
-        return self.pcbnew.GetBoard()
+        return None if _ipc_of(self) else self.pcbnew.GetBoard()
 
     def _check_variants(self) -> None:
         """Refuse a board that gained design variants since the window opened without them.
@@ -1042,8 +1087,10 @@ class JLCPCBTools(wx.Frame):
         The session's guard, until the backend can say whether the board has
         design variants.
         """
-        if not getattr(self, "_variant_mode", False) and _board_has_variants(
-            self.pcbnew.GetBoard()
+        if (
+            not getattr(self, "_variant_mode", False)
+            and not _ipc_of(self)
+            and _board_has_variants(self.pcbnew.GetBoard())
         ):
             raise BoardChanged(
                 "The PCB now contains variants. Reopen JLCPCB Tools to edit them."
@@ -1466,7 +1513,8 @@ class JLCPCBTools(wx.Frame):
                     )
                 self.store = controller.cache
                 self._set_project_storage_error(None)
-                self._impedance.attach_store(self.store)
+                if self._impedance is not None:
+                    self._impedance.attach_store(self.store)
                 controller._update_enabled()
                 self._maybe_show_schematic_storage_notice(project_db_preexisted)
             except (sqlite3.Error, OSError, ValueError, RuntimeError) as error:
@@ -1501,7 +1549,8 @@ class JLCPCBTools(wx.Frame):
             self._migrate_legacy_assignments()
             if self.session.lock.tripped:
                 return
-            self._impedance.attach_store(self.store)
+            if self._impedance is not None:
+                self._impedance.attach_store(self.store)
             self._maybe_show_schematic_storage_notice(project_db_preexisted)
             if self._variant_mode:
                 from .variant.controller import VariantMainController
@@ -1973,7 +2022,11 @@ class JLCPCBTools(wx.Frame):
 
     def init_fabrication(self) -> None:
         """Initialize the fabrication."""
-        self.fabrication = Fabrication(self, self._legacy_board())
+        self.fabrication = (
+            IpcFabrication(self, _ipc_of(self))
+            if _ipc_of(self)
+            else Fabrication(self, self._legacy_board())
+        )
 
     def reset_gauge(self, *_):
         """Initialize the gauge."""
@@ -2721,6 +2774,8 @@ class JLCPCBTools(wx.Frame):
         if self.auto_select_alike and self.footprint_list.GetSelectedItemsCount() == 1:
             self.select_alike_parts()
 
+        if _ipc_of(self):
+            return  # selecting in the PCB editor needs KiCad's Python scripting
         # clear the present selections
         selection = self.pcbnew.GetCurrentSelection()
         for selected in selection:
@@ -3058,6 +3113,8 @@ class JLCPCBTools(wx.Frame):
 
     def count_order_number_placeholders(self):
         """Count the JLC order/serial number placeholders."""
+        if _ipc_of(self):
+            return _ipc_of(self).count_order_placeholders(self.logger)
         count = 0
         for drawing in collection_items(self._legacy_board(), "GetDrawings"):
             if drawing.IsOnLayer(kicad_pcbnew.F_SilkS) or drawing.IsOnLayer(
@@ -3117,7 +3174,11 @@ class JLCPCBTools(wx.Frame):
         self, stage: str, placeholder_count: int, generation_count: int
     ) -> dict[str, str]:
         """Build environment variables for configured generation hooks."""
-        board_filename = self._legacy_board().GetFileName()
+        board_filename = (
+            _ipc_of(self).board_file_name()
+            if _ipc_of(self)
+            else self._legacy_board().GetFileName()
+        )
         artifact_paths = self.fabrication.get_artifact_paths()
         env = os.environ.copy()
         env.update(
@@ -3202,6 +3263,15 @@ class JLCPCBTools(wx.Frame):
                 self.pcbnew,
                 empty_pours,
                 for_review=True,
+                **(
+                    {
+                        "preview_unavailable": _ipc_of(self).unavailable(
+                            "Copper zone preview"
+                        )
+                    }
+                    if _ipc_of(self)
+                    else {}
+                ),
             )
             try:
                 result = dialog.ShowModal()
@@ -3661,6 +3731,8 @@ class JLCPCBTools(wx.Frame):
 
     def drc_review_findings(self) -> list[Finding]:
         """Run the forced DRC; return its errors, or why it couldn't run, as findings."""
+        if _ipc_of(self):
+            return unavailable_findings(_ipc_of(self), self.settings)
         if not self.settings.get("gerber", {}).get("force_drc", False):
             return []
 
@@ -3839,7 +3911,7 @@ class JLCPCBTools(wx.Frame):
             )
         )
         coverage = collect_saved_board_coverage(
-            board.GetFileName(),
+            _ipc_of(self).board_file_name() if _ipc_of(self) else board.GetFileName(),
             state[0],
             plan.rows,
             load_board=read_saved_pcb_assignments,
@@ -3900,7 +3972,12 @@ class JLCPCBTools(wx.Frame):
                 identity = getattr(self, "_schematic_board_identity", None)
                 if (
                     identity is not None
-                    and board_identity(self.pcbnew.GetBoard()) != identity
+                    and (
+                        _ipc_of(self).board_identity()
+                        if _ipc_of(self)
+                        else board_identity(self.pcbnew.GetBoard())
+                    )
+                    != identity
                 ):
                     raise BoardChanged(
                         f"{BOARD_REPLACED_REASON} Reopen JLCPCB Tools before saving "

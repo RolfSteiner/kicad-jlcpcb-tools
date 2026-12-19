@@ -6,6 +6,7 @@ import csv
 from dataclasses import dataclass
 import hashlib
 from importlib import import_module
+import importlib.util
 import logging
 import math
 import os
@@ -18,28 +19,45 @@ from typing import TYPE_CHECKING, Any, Optional
 import unicodedata
 import weakref
 
-from pcbnew import (  # pylint: disable=import-error
-    DRILL_MARKS_NO_DRILL_SHAPE,
-    EXCELLON_WRITER,
-    PAD_ATTRIB_NPTH,
-    PLOT_CONTROLLER,
-    PLOT_FORMAT_GERBER,
-    ZONE_FILLER,
-    B_Cu,
-    B_Mask,
-    B_Paste,
-    B_SilkS,
-    Edge_Cuts,
-    F_Cu,
-    F_Mask,
-    F_Paste,
-    F_SilkS,
-    FromMM,
-    IsCopperLayer,
-    Refresh,
-    ToMM,
-    wxPoint,
-)
+try:
+    from pcbnew import (  # pylint: disable=import-error
+        DRILL_MARKS_NO_DRILL_SHAPE,
+        EXCELLON_WRITER,
+        PAD_ATTRIB_NPTH,
+        PLOT_CONTROLLER,
+        PLOT_FORMAT_GERBER,
+        ZONE_FILLER,
+        B_Cu,
+        B_Mask,
+        B_Paste,
+        B_SilkS,
+        Edge_Cuts,
+        F_Cu,
+        F_Mask,
+        F_Paste,
+        F_SilkS,
+        FromMM,
+        IsCopperLayer,
+        Refresh,
+        ToMM,
+        wxPoint,
+    )
+except ImportError:
+    # KiCad without Python scripting, where the IPC launcher blocks pcbnew:
+    # fabrication files are made through IpcFabrication, which needs only
+    # these. A pcbnew that is there but fails to import is a real error.
+    try:
+        _present = importlib.util.find_spec("pcbnew") is not None
+    except ValueError:  # a module object without a spec is already imported
+        _present = True
+    if _present:
+        raise
+    from .kicad_backend.units import (  # noqa: I001
+        PAD_ATTRIB_NPTH,
+        FromMM,
+        ToMM,
+        wxPoint,
+    )
 
 from .bom_csv import BomGroup, plan_bom
 from .copper_zones import EmptyCopperZone, collect_empty_copper_zones
